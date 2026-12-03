@@ -194,6 +194,42 @@ async function samplePaint(view) {
   }
 }
 
+function withTimeout(promise, ms, label) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      resolve({ ok: false, timeout: true, reason: `${label}-timeout-${ms}ms` });
+    }, ms);
+    Promise.resolve(promise)
+      .then((val) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(val);
+      })
+      .catch((err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve({ ok: false, reason: String(err?.message || err) });
+      });
+  });
+}
+
+function trimBlankLog() {
+  try {
+    const p = blankLogPath();
+    if (!fs.existsSync(p)) return;
+    const st = fs.statSync(p);
+    if (st.size <= 2 * 1024 * 1024) return;
+    const buf = fs.readFileSync(p, "utf8");
+    const lines = buf.split(/\r?\n/);
+    fs.writeFileSync(p, lines.slice(-2000).join("\n") + "\n", "utf8");
+  } catch {}
+}
+
 async function checkActivePaint(reason, delayMs) {
   const accountId = activeAccountId;
   const view = accountId ? views.get(accountId) : null;
@@ -202,10 +238,12 @@ async function checkActivePaint(reason, delayMs) {
     return { blank: false, skipped: true };
   }
   const snap = snapshotView(accountId, view);
-  const dom = await probeDom(view);
-  const paint = await samplePaint(view);
+  const dom = await withTimeout(probeDom(view), 3000, "probeDom");
+  const paint = await withTimeout(samplePaint(view), 3000, "capturePage");
   const blank =
     paint.blankLike === true ||
+    paint.timeout === true ||
+    dom.timeout === true ||
     (dom && dom.hasApp === false && !dom.error && delayMs >= 900) ||
     paint.ok === false;
   const payload = {
@@ -222,13 +260,15 @@ async function checkActivePaint(reason, delayMs) {
   if (blank && paint.ok) {
     try {
       fs.mkdirSync(blankShotDir(), { recursive: true });
-      const img = await view.webContents.capturePage();
-      const file = path.join(
-        blankShotDir(),
-        `${new Date().toISOString().replace(/[:.]/g, "-")}-${accountId || "unknown"}.png`
-      );
-      fs.writeFileSync(file, img.toPNG());
-      diagLog("blank-screenshot", { file, accountId });
+      const img = await withTimeout(view.webContents.capturePage(), 3000, "shot");
+      if (img && typeof img.toPNG === "function") {
+        const file = path.join(
+          blankShotDir(),
+          `${new Date().toISOString().replace(/[:.]/g, "-")}-${accountId || "unknown"}.png`
+        );
+        fs.writeFileSync(file, img.toPNG());
+        diagLog("blank-screenshot", { file, accountId });
+      }
     } catch (err) {
       diagLog("blank-screenshot-failed", { accountId, error: String(err?.message || err) });
     }
@@ -396,6 +436,7 @@ function handleProtocolLaunch(url) {
   return true;
 }
 
+app.disableHardwareAcceleration();
 app.commandLine.appendSwitch("disable-renderer-backgrounding");
 app.commandLine.appendSwitch("disable-backgrounding-occluded-windows");
 app.commandLine.appendSwitch("disable-background-timer-throttling");
@@ -635,7 +676,7 @@ function layoutShell(height) {
   });
 }
 
-function layoutViews() {
+function layoutViews(options = {}) {
   if (!mainWindow) return;
   const [, height] = mainWindow.getContentSize();
   layoutShell(height);
@@ -652,7 +693,7 @@ function layoutViews() {
     hibernateView(view);
   }
   const activeView = activeAccountId ? views.get(activeAccountId) : null;
-  if (activeView && bounds) wakeView(activeView, bounds);
+  if (activeView && bounds) wakeView(activeView, bounds, options);
 
   if (shellView && mainWindow) {
     setViewAttached(shellView, true);
@@ -1008,10 +1049,7 @@ function switchAccount(id) {
     viewCount: views.size,
   });
   createAccountView(accounts.find((a) => a.id === id));
-  layoutViews();
-  const view = views.get(id);
-  const bounds = activeBounds();
-  if (view && bounds) wakeView(view, bounds, { focus: true, force: true });
+  layoutViews({ focus: true, force: true });
   saveAccounts();
   sendAccountState();
   scheduleBlankChecks("switch");
@@ -1351,6 +1389,10 @@ if (gotSingleInstanceLock) {
     else focusMainWindow();
   });
 
+  app.on("child-process-gone", (_event, details) => {
+    diagLog("child-process-gone", { details });
+  });
+
   app.whenReady().then(() => {
     registerProtocolClient();
     setupMenu();
@@ -1362,16 +1404,17 @@ if (gotSingleInstanceLock) {
     try {
       fs.mkdirSync(blankShotDir(), { recursive: true });
     } catch {}
+    trimBlankLog();
     diagLog("app-ready", {
       version: app.getVersion(),
       electron: process.versions.electron,
       chrome: process.versions.chrome,
+      hardwareAcceleration: false,
       accounts: accounts.map((a) => ({ id: a.id, name: a.name })),
       activeAccountId,
       logPath: blankLogPath(),
       shotDir: blankShotDir(),
     });
-    startPaintWatch();
     setupAutoUpdater({
       getMainWindow: () => mainWindow,
       focusMainWindow,
