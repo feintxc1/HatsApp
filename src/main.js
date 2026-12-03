@@ -45,6 +45,7 @@ const unreadByAccount = new Map();
 let blankCheckSeq = 0;
 let paintWatchTimer = null;
 let lastInputLogAt = 0;
+let lastBlurAt = 0;
 
 const gotSingleInstanceLock = app.requestSingleInstanceLock();
 if (!gotSingleInstanceLock) {
@@ -1143,10 +1144,22 @@ function createWindow() {
     }
   });
   mainWindow.on("focus", () => {
-    diagLog("window-focus", { activeAccountId });
+    const blurredForMs = lastBlurAt ? Date.now() - lastBlurAt : 0;
+    diagLog("window-focus", { activeAccountId, blurredForMs });
     applyThrottlingForWindowState();
+    if (blurredForMs >= 10000) {
+      const view = activeAccountId ? views.get(activeAccountId) : null;
+      if (view && !view.webContents.isDestroyed()) {
+        try {
+          view.webContents.invalidate();
+        } catch {}
+        nudgeViewBounds(view, "focus-after-blur");
+        scheduleBlankChecks("focus-after-blur");
+      }
+    }
   });
   mainWindow.on("blur", () => {
+    lastBlurAt = Date.now();
     diagLog("window-blur", { activeAccountId });
   });
   mainWindow.on("close", (event) => {
